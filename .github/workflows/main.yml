@@ -1,0 +1,146 @@
+name: Windows RDP + VNC via Tailscale
+
+on:
+  workflow_dispatch:
+
+jobs:
+  setup:
+    runs-on: windows-latest
+    timeout-minutes: 3600
+
+    steps:
+      - name: Enable RDP and Firewall (optional)
+        shell: pwsh
+        run: |
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name "fDenyTSConnections" -Value 0 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "UserAuthentication" -Value 0 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "SecurityLayer" -Value 0 -Force
+          netsh advfirewall firewall delete rule name="RDP-Tailscale" > $null 2>&1
+          netsh advfirewall firewall add rule name="RDP-Tailscale" dir=in action=allow protocol=TCP localport=3389
+          Restart-Service -Name TermService -Force
+
+      - name: Create local user
+        shell: pwsh
+        env:
+          RDP_USERNAME: ${{ secrets.RDP_USERNAME }}
+          RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
+        run: |
+          $u = $env:RDP_USERNAME
+          $p = $env:RDP_PASSWORD
+          if (-not $u -or -not $p) { exit 1 }
+          $sec = ConvertTo-SecureString $p -AsPlainText -Force
+          $existing = Get-LocalUser -Name $u -ErrorAction SilentlyContinue
+          if (-not $existing) { New-LocalUser -Name $u -Password $sec -AccountNeverExpires }
+          else { Set-LocalUser -Name $u -Password $sec }
+          Add-LocalGroupMember -Group "Remote Desktop Users" -Member $u -ErrorAction SilentlyContinue
+          Add-LocalGroupMember -Group "Administrators" -Member $u -ErrorAction SilentlyContinue
+          echo "RDP_USERNAME=$u" >> $env:GITHUB_ENV
+          echo "RDP_PASSWORD=$p" >> $env:GITHUB_ENV
+
+      - name: Install Tailscale
+        shell: pwsh
+        run: |
+          $tsUrl = "https://pkgs.tailscale.com/stable/tailscale-setup-1.82.0-amd64.msi"
+          $installerPath = "$env:TEMP\tailscale.msi"
+          Invoke-WebRequest -Uri $tsUrl -OutFile $installerPath
+          Start-Process msiexec.exe -ArgumentList "/i", "`"$installerPath`"", "/quiet", "/norestart" -Wait
+          Remove-Item $installerPath -Force
+
+      - name: Connect Tailscale
+        shell: pwsh
+        env:
+          TAILSCALE_AUTH_KEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
+        run: |
+          if (-not $env:TAILSCALE_AUTH_KEY -or $env:TAILSCALE_AUTH_KEY.Trim().Length -eq 0) {
+            Write-Error "TAILSCALE_AUTH_KEY secret not provided"
+            exit 1
+          }
+          & "$env:ProgramFiles\Tailscale\tailscale.exe" up --authkey=$env:TAILSCALE_AUTH_KEY --hostname=gh-runner-$env:GITHUB_RUN_ID
+          # Get Tailscale IP
+          $tsIP = $null
+          $retries = 0
+          while (-not $tsIP -and $retries -lt 12) {
+              $tsIP = (& "$env:ProgramFiles\Tailscale\tailscale.exe" ip -4 | Select-String -Pattern '\d+\.\d+\.\d+\.\d+' -AllMatches).Matches.Value -join ','
+              if ($tsIP) { break }
+              Start-Sleep -Seconds 5
+              $retries++
+          }
+          if (-not $tsIP) {
+              Write-Error "Tailscale IP not assigned"
+              exit 1
+          }
+          $firstIP = $tsIP.Split(',')[0].Trim()
+          echo "TAILSCALE_IP=$firstIP" >> $env:GITHUB_ENV
+          Write-Host "Tailscale IP: $firstIP"
+
+      - name: Install VNC Server (TightVNC)
+        shell: pwsh
+        run: |
+          $url = "https://www.tightvnc.com/download/2.8.84/tightvnc-2.8.84-gpl-setup-64bit.msi"
+          $installer = "$env:TEMP\tightvnc.msi"
+          Invoke-WebRequest -Uri $url -OutFile $installer
+          # Silent install: /quiet /norestart
+          Start-Process msiexec.exe -ArgumentList "/i", "`"$installer`"", "/quiet", "/norestart" -Wait
+          Remove-Item $installer -Force
+
+      - name: Configure VNC Server with Password
+        shell: pwsh
+        env:
+          VNC_PASSWORD: ${{ secrets.RDP_PASSWORD }}  # reuse RDP password
+        run: |
+          $pass = $env:VNC_PASSWORD
+          if (-not $pass -or $pass.Length -lt 8) {
+            Write-Warning "Password too short, but continuing"
+          }
+          # Set VNC password using tightvnc's command-line tool
+          $vncPasswd = "C:\Program Files\TightVNC\tvnserver.exe"
+          if (Test-Path $vncPasswd) {
+            # Set password: echo password | program -setpasswd
+            # For TightVNC, we can use the -controlapp -setpassword command
+            # But easier: use the GUI? Alternative: write registry directly?
+            # Actually, TightVNC stores hashed password in registry, but we can use the command line:
+            # Create a temp file with password and use tvnserver.exe -setpassword
+            $passFile = "$env:TEMP\vncpass.txt"
+            $pass | Out-File -FilePath $passFile -Encoding ascii -NoNewline
+            & $vncPasswd -controlapp -setpassword $passFile
+            Remove-Item $passFile -Force
+            # Also start the service
+            & $vncPasswd -service -start
+            Start-Sleep -Seconds 3
+            Write-Host "VNC password set and service started"
+          } else {
+            Write-Error "TightVNC not found"
+            exit 1
+          }
+
+      - name: Verify VNC is listening
+        shell: pwsh
+        run: |
+          # Check port 5900
+          $port = Test-NetConnection -ComputerName localhost -Port 5900 -InformationLevel Quiet
+          if ($port) {
+            Write-Host "VNC is listening on port 5900"
+          } else {
+            Write-Warning "VNC not listening, trying to start manually"
+            & "C:\Program Files\TightVNC\tvnserver.exe" -service -start
+          }
+
+      - name: Display Access Information
+        shell: pwsh
+        run: |
+          Write-Host "`n========================================="
+          Write-Host "   TAILSCALE + VNC ACCESS"
+          Write-Host "========================================="
+          Write-Host "Tailscale IP   : $env:TAILSCALE_IP"
+          Write-Host "VNC Port       : 5900"
+          Write-Host "VNC Password   : $env:RDP_PASSWORD  (use same as RDP)"
+          Write-Host "RDP Username   : $env:RDP_USERNAME (if you want to use RDP instead)"
+          Write-Host "========================================="
+          Write-Host "`nConnect via any VNC client to:"
+          Write-Host "$env:TAILSCALE_IP:5900"
+          Write-Host "`nThis workflow will keep running. Press Cancel in Actions to stop."
+
+          while ($true) {
+            Write-Host "[$(Get-Date)] Tunnel alive..."
+            Start-Sleep -Seconds 300
+          }
